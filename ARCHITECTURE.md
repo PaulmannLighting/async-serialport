@@ -107,3 +107,66 @@ The worker future itself returns the owned serial port after all command senders
 are dropped. A guard retains a sender until its drop path has returned the port.
 Failed ordinary I/O response sends are ignored because they mean the requesting
 async half no longer waits for the result.
+
+## Planned Linux UART Drain
+
+A flush currently calls `Write::flush` inside the same worker poll that
+services reads. For a native Linux TTY, `serialport` calls `tcdrain`. The
+readiness helper can report that bytes are available while that call is
+waiting, but only the owning worker can read them.
+
+Eight instrumented starts of a smik test gateway recorded 752 inbound ASH DATA
+frames. The median time from UART readability to the actual read was 20.7 ms,
+and 98.2% of cumulative read-ready wait time overlapped an outgoing drain.
+The median time from UART readability to completion of the ACK drain was
+24.5 ms, with a maximum of 83.3 ms. All 752 ACK drains completed on the host.
+The runs produced no retransmitted DATA or ASH `0x51` errors, so the cause of
+previous ACK retry exhaustion remains unconfirmed.
+
+A read-only probe checked `TIOCOUTQ` and `TIOCSERGETLSR` on the same gateway's
+`/dev/ttymxc3` (ARMv7, Linux 6.6.36, `imx-uart`) during one ordinary service
+startup. All 24,000 queries to each ioctl succeeded. The probe observed 68
+busy-to-idle transitions. In 86 samples the software queue was empty while the
+UART still reported busy.
+
+### Worker Design
+
+- Keep one owning `Worker` future. Use nonblocking reads and partial writes
+  for the native Linux path. Reuse the readiness helper to wake the worker for
+  readable and writable events and timed drain checks. Keep port I/O in the
+  worker and retain the runtime-agnostic API.
+- Represent a flush as a pending request. After submitting all preceding bytes,
+  hold later writes in order while continuing to service reads. Complete the
+  flush when `TIOCOUTQ` reports zero queued bytes and `TIOCSERGETLSR` reports
+  `TIOCSER_TEMT`. Arm timed checks only while a drain is pending.
+  [Linux TTY ioctl reference](https://www.kernel.org/pub/linux/docs/man-pages/book/man-pages-6.11.pdf#page=1175)
+- On a drain deadline or status error, fail the transport before sending more
+  bytes. Cancel pending waits on shutdown and quiesce I/O before giving a
+  `SerialPortGuard` exclusive access.
+- Obtain a safe Linux transmit-status accessor in `serialport` before opting
+  into this mode on supported native TTYs. Version 4.10.1 exposes
+  `bytes_to_write()` for the software queue. The generic `nix` and `rustix`
+  ioctl interfaces require unsafe calls.
+  [serialport source](https://docs.rs/crate/serialport/4.10.1/source/src/posix/tty.rs)
+  · [nix ioctl API](https://docs.rs/nix/latest/nix/macro.ioctl_read_bad.html)
+  · [rustix ioctl API](https://docs.rs/rustix/latest/rustix/ioctl/fn.ioctl.html)
+
+### Verification
+
+1. Hold a drain pending in a worker test and inject incoming bytes. Require
+   read delivery before the drain is released and verify that later writes
+   stay ordered. Exercise a drain deadline and confirm the worker releases
+   the port cleanly.
+2. In `ashv2`, keep processing incoming DATA while a send is pending. Use a
+   stalled-drain test to require payload delivery before the drain is
+   released, then verify the correct ACK is the next frame ahead of queued
+   DATA. Keep the existing DATA ACK deadline anchored to send completion and
+   cover peer ACKs that arrive before local drain completion.
+3. Run eight matched control and candidate startup pairs on the test gateway
+   with the same firmware, serial settings, workload, and instrumentation.
+   Alternate the order within pairs. Compare median, 95th percentile, and
+   maximum latency from UART readability through read, ACK enqueue, and ACK
+   drain completion. Confirm reads progress during actual drains and count
+   retransmissions, `0x51`, and service restarts. If the control produces no
+   `0x51`, report the measured latency change and leave the historical cause
+   open.
