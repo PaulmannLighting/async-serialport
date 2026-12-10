@@ -108,7 +108,12 @@ are dropped. A guard retains a sender until its drop path has returned the port.
 Failed ordinary I/O response sends are ignored because they mean the requesting
 async half no longer waits for the result.
 
-## Planned Linux UART Drain
+## Linux UART Drain (Deferred)
+
+Keep the current flush implementation for now. Revisit this decision if
+outgoing drains contribute to missed read or ACK latency targets, or if
+DATA retransmissions, ACK retry exhaustion, or ASH `0x51` errors recur
+alongside drain stalls.
 
 A flush currently calls `Write::flush` inside the same worker poll that
 services reads. For a native Linux TTY, `serialport` calls `tcdrain`. The
@@ -129,7 +134,7 @@ startup. All 24,000 queries to each ioctl succeeded. The probe observed 68
 busy-to-idle transitions. In 86 samples the software queue was empty while the
 UART still reported busy.
 
-### Worker Design
+### Proposed Worker Design
 
 - Keep one owning `Worker` future. Use nonblocking reads and partial writes
   for the native Linux path. Reuse the readiness helper to wake the worker for
@@ -151,7 +156,7 @@ UART still reported busy.
   · [nix ioctl API](https://docs.rs/nix/latest/nix/macro.ioctl_read_bad.html)
   · [rustix ioctl API](https://docs.rs/rustix/latest/rustix/ioctl/fn.ioctl.html)
 
-### Verification
+### Verification if Work Resumes
 
 1. Hold a drain pending in a worker test and inject incoming bytes. Require
    read delivery before the drain is released and verify that later writes
